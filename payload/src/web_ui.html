@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>ps5debug-mcp — Native PS5 Debugger & GDBServer</title>
+<style>
+  :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --ok:#3fb950; --err:#f85149; }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:18px; background:var(--bg); color:var(--text); font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,monospace; }
+  h1 { margin:0 0 8px; font-size:20px; color:var(--accent); }
+  .bar { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:14px; background:var(--card); border:1px solid var(--border); padding:10px 12px; border-radius:8px; }
+  input, select, button { background:#0d1117; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 10px; font:13px monospace; }
+  button { background:#21262d; cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:#1f6feb; border-color:#388bfd; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(360px,1fr)); gap:14px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px; }
+  .card h2 { margin:0 0 8px; font-size:15px; color:var(--accent); }
+  pre { margin:8px 0 0; background:#090c10; border:1px solid var(--border); border-radius:6px; padding:10px; max-height:300px; overflow:auto; font-size:12px; white-space:pre-wrap; word-break:break-all; }
+  .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; border:1px solid var(--border); }
+  .ok { color:var(--ok); border-color:var(--ok); }
+  .err { color:var(--err); border-color:var(--err); }
+</style>
+</head>
+<body>
+  <h1>ps5debug-mcp <span style="color:var(--muted);font-size:13px">Standalone Rust PS5 Debugger + GDBServer (:2159)</span></h1>
+  <div class="bar">
+    <label>PIN: <input id="pin" type="password" placeholder="6-digit PIN" style="width:110px"/></label>
+    <button class="primary" onclick="refreshAll()">Refresh Status</button>
+    <button onclick="callTool('ps5_debug_foreground_app',{},'procOut')">Foreground App</button>
+    <button onclick="callTool('ps5_debug_list_processes',{limit:64},'procOut')">List Processes</button>
+    <span id="statusBadge" class="pill">loading...</span>
+    <span id="gdbBadge" class="pill">GDB :2159</span>
+  </div>
+  <div class="grid">
+    <div class="card">
+      <h2>Processes & Attach</h2>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <input id="pid" placeholder="PID" style="width:90px"/>
+        <button class="primary" onclick="callTool('ps5_debug_attach',{pid:Number(val('pid'))},'ctrlOut')">Attach</button>
+        <button onclick="callTool('ps5_debug_detach',{},'ctrlOut')">Detach</button>
+        <button onclick="callTool('ps5_debug_control',{action:'stop'},'ctrlOut')">Stop</button>
+        <button onclick="callTool('ps5_debug_control',{action:'continue'},'ctrlOut')">Continue</button>
+        <button onclick="callTool('ps5_debug_control',{action:'step'},'ctrlOut')">Step</button>
+        <button onclick="callTool('ps5_debug_control',{action:'step_over'},'ctrlOut')">Step Over</button>
+      </div>
+      <pre id="procOut">Enter PIN and click List Processes or Foreground App.</pre>
+    </div>
+    <div class="card">
+      <h2>Memory Inspector & Disassembly</h2>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <input id="addr" placeholder="0x400000" style="width:160px"/>
+        <input id="len" value="64" style="width:64px"/>
+        <button onclick="callTool('ps5_debug_read_memory',{pid:numOrUndef('pid'),address:val('addr'),length:Number(val('len')),format:'hexdump'},'memOut')">Hexdump</button>
+        <button onclick="callTool('ps5_debug_disassemble',{pid:numOrUndef('pid'),address:val('addr')||undefined,count:20},'memOut')">Disassemble</button>
+        <button onclick="callTool('ps5_debug_proc_maps',{pid:numOrUndef('pid'),exec_only:true},'memOut')">Exec Maps</button>
+      </div>
+      <pre id="memOut">Memory/disasm output appears here.</pre>
+    </div>
+    <div class="card">
+      <h2>Registers, Breakpoints & Tracepoints</h2>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <button onclick="callTool('ps5_debug_registers',{include_dbregs:true,include_diff:true},'ctrlOut')">Registers</button>
+        <button onclick="callTool('ps5_debug_stack_trace',{},'ctrlOut')">Stack Trace</button>
+        <button onclick="callTool('ps5_debug_list_breakpoints',{},'ctrlOut')">Breakpoints</button>
+        <button onclick="callTool('ps5_debug_tracepoints',{action:'read'},'ctrlOut')">Tracepoints</button>
+      </div>
+      <pre id="ctrlOut">Execution & register inspector output.</pre>
+    </div>
+    <div class="card">
+      <h2>Crash Dump & GDBServer (:2159)</h2>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <button onclick="callTool('ps5_debug_crash_dump',{action:'latest'},'crashOut')">Latest Crash Dump</button>
+        <button onclick="callTool('ps5_debug_crash_dump',{action:'capture_now'},'crashOut')">Capture Now</button>
+        <button onclick="callTool('ps5_debug_gdb_server',{action:'status'},'crashOut')">GDB Status</button>
+      </div>
+      <pre id="crashOut">Connect GDB/LLDB/VS Code: target remote &lt;PS5_IP&gt;:2159</pre>
+    </div>
+  </div>
+<script>
+const val = id => document.getElementById(id).value.trim();
+const numOrUndef = id => { const v = val(id); return v ? Number(v) : undefined; };
+let rpcId = 1;
+async function refreshAll() {
+  try {
+    const r = await fetch('/api/status');
+    const s = await r.json();
+    const b = document.getElementById('statusBadge');
+    b.className = 'pill ok';
+    b.textContent = `${s.service} v${s.version} | FW ${s.fw} | PID ${s.attached_pid}`;
+    const g = document.getElementById('gdbBadge');
+    g.className = s.gdb_connected ? 'pill ok' : 'pill';
+    g.textContent = `GDB :${s.gdb_port} (${s.gdb_connected ? 'client connected' : 'listening'})`;
+  } catch (e) {
+    const b = document.getElementById('statusBadge');
+    b.className = 'pill err';
+    b.textContent = 'offline';
+  }
+}
+async function callTool(name, args, outId) {
+  const pin = val('pin');
+  const out = document.getElementById(outId);
+  out.textContent = 'Running ' + name + '...';
+  try {
+    const cleanArgs = {};
+    for (const [k,v] of Object.entries(args)) if (v !== undefined && v !== '') cleanArgs[k] = v;
+    const r = await fetch('/mcp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + pin },
+      body: JSON.stringify({ jsonrpc: '2.0', id: rpcId++, method: 'tools/call', params: { name, arguments: cleanArgs } })
+    });
+    const j = await r.json();
+    const txt = j?.result?.content?.[0]?.text ?? JSON.stringify(j, null, 2);
+    try { out.textContent = JSON.stringify(JSON.parse(txt), null, 2); } catch { out.textContent = txt; }
+    refreshAll();
+  } catch (e) {
+    out.textContent = 'Error: ' + e;
+  }
+}
+refreshAll();
+</script>
+</body>
+</html>

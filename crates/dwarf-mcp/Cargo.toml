@@ -1,0 +1,20 @@
+[package]
+name = "ps5debug-dwarf-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust host DWARF source-level debugging MCP companion for ps5debug-mcp (addr <-> file:line:fn, source snippets, and crash dump symbolization)"
+publish = false
+
+[[bin]]
+name = "ps5debug-dwarf-mcp"
+path = "src/main.rs"
+
+[dependencies]
+addr2line = { version = "0.24", features = ["std", "fallible-iterator", "rustc-demangle", "cpp_demangle"] }
+gimli = "0.31"
+object = { version = "0.36", default-features = false, features = ["read_core", "elf", "std"] }
+ps5-debug-core = { path = "../debug-core" }
+ps5-mcp-core = { git = "https://github.com/renan-marcel/ps5-mcp-core.git", tag = "v0.1.0" }
+serde_json = "1"
