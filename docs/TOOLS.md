@@ -1,59 +1,41 @@
-# MCP Tools Reference
+# MCP Tools Reference (`ps5debug-mcp` v0.2.0)
 
-All tools return JSON text payloads. Addresses accept either integers or hex strings (`"0x700001234"`). When `pid` is omitted, the server uses the currently attached PID or queries `ps5_foreground_app`.
+## On-PS5 Tools (`ps5debugd.elf`, `:9094/mcp`)
 
-## Connection & Status
-
-| Tool | Arguments | Description |
+| Tool | Category | Description |
 | :--- | :--- | :--- |
-| `ps5_connect` | `host` (or `PS5_DEBUG_HOST`), `port=744`, `timeout=8.0` | Connects to `ps5debug-NG` and fetches protocol version, FW version, and branding. |
-| `ps5_disconnect` | — | Detaches debugger (if attached), stops klog/interrupt listeners, closes TCP socket. |
-| `ps5_status` | — | Shows connection state, attached PID, listener state, queued stop events, and klog status. |
+| `ps5_debug_status` | Status | Version, firmware, ptrace policy status, attached PID, GDBServer status, BP/WP/tracepoint/crash-dump counts. |
+| `ps5_debug_list_processes` | Process | List running PS5 processes (`pid`, `ppid`, `name`, `title_id`, `state`, `rss_mib`, filterable). |
+| `ps5_debug_foreground_app` | Process | Detect active foreground game/homebrew app (`pid`, `title_id`, `name`, `main_exec_base`). |
+| `ps5_debug_proc_maps` | Process | List virtual memory mappings (`start`, `end`, `size`, `prot`, `name`, `exec_only`, `filter`). |
+| `ps5_debug_read_memory` | Memory Inspector | Read process memory as `hexdump`, `hex`, or typed scalar (`u8..f64`, `ptr`, `cstr`). |
+| `ps5_debug_write_memory` | Memory Inspector | Write hex bytes or typed value via `mdbg` + 4-level PT/DMAP fallback with exact readback verification. |
+| `ps5_debug_pointer_chain` | Memory Inspector | Dereference multi-level pointer chains (`base` + comma-separated `offsets`) and read final value. |
+| `ps5_debug_scan_aob` | Memory Inspector | Scan range or executable mapping for AOB byte pattern with `??` wildcards. |
+| `ps5_debug_mem_snapshot` | Memory Inspector | `save`, `diff`, or `list` named memory snapshots (4 × 4 KiB in BSS) with byte-span diffs. |
+| `ps5_debug_disassemble` | Disassembly | Live x86-64 disassembly (`yaxpeax-x86`, Intel syntax, bytes, branch & RIP-relative targets). |
+| `ps5_debug_attach` | Execution | Attach to PID via elevated `ptrace`, stop target, and snapshot initial registers. |
+| `ps5_debug_detach` | Execution | Restore all `0xCC` bytes, clear `DR0–DR3` on all LWPs, and detach cleanly. |
+| `ps5_debug_control` | Execution | `continue`, `stop`, `step`, `step_over` (auto temporary BP past `CALL`), or `poll_stop`. |
+| `ps5_debug_list_threads` | Execution | List thread LWPIDs or `suspend` / `resume` a specific thread. |
+| `ps5_debug_registers` | Register Inspector | Read GP registers + decoded `RFLAGS` + register diff since previous stop + optional `DR0–DR7` & FPU/`XMM0–15`. |
+| `ps5_debug_set_register` | Register Inspector | Modify a GP register (`rax..r15`, `rip`, `rsp`, `rbp`, `rflags`) on a stopped thread. |
+| `ps5_debug_stack_trace` | Stack | Walk RBP frame chain with VM map module/offset resolution. |
+| `ps5_debug_set_breakpoint` | Breakpoints | Set software `0xCC` breakpoint with optional C-like `condition`, `tracepoint: true`, and `watch_expr`. |
+| `ps5_debug_clear_breakpoint` | Breakpoints | Remove software breakpoint by `slot`, `address`, or `all: true` (restores original byte). |
+| `ps5_debug_set_watchpoint` | Data Breakpoints | Set hardware `DR0–DR3` watchpoint/breakpoint (`exec` / `write` / `rw`, len `1/2/4/8`) with optional `condition` or `tracepoint`. |
+| `ps5_debug_clear_watchpoint` | Data Breakpoints | Clear hardware `DR0–DR3` watchpoint by `slot` or `all: true`. |
+| `ps5_debug_list_breakpoints` | Breakpoints | List all active software breakpoints and hardware watchpoints with conditions and hit counts. |
+| `ps5_debug_tracepoints` | Tracepoints | `read` or `clear` the 64-entry tracepoint hit ring buffer. |
+| `ps5_debug_crash_dump` | Crash Dump | Read last auto-captured fatal crash dump (`latest`) or trigger `capture_now`. |
+| `ps5_debug_gdb_server` | GDBServer | Inspect, `enable`, `disable`, or `disconnect_client` on the embedded GDB RSP server (`:2159`). |
 
-## Processes, Maps & ASLR Translation
+## Optional Host Companion (`ps5debug-dwarf-mcp`, `:8794/mcp` or `--stdio`)
 
-| Tool | Arguments | Description |
-| :--- | :--- | :--- |
-| `ps5_list_processes` | — | Lists all running processes (`pid`, `name`). |
-| `ps5_foreground_app` | — | Returns the active foreground title (`pid`, `titleid`, `contentid`, `name`, `app_ver`). |
-| `ps5_proc_info` | `pid` (optional) | Returns `name`, `path`, `titleid`, and `contentid`. |
-| `ps5_proc_maps` | `pid`, `filter_name` | Lists virtual memory segments (`start`, `end`, `size`, `offset`, `prot`). |
-| `ps5_resolve_address` | `address`, `pid`, `module="eboot.bin"`, `bn_base="0x0"`, `direction="bn_to_ps5"` | Converts between Binary Ninja / ELF addresses and live PS5 ASLR addresses. |
-
-## Memory, AOB Scan & Server-Side Disassembly
-
-| Tool | Arguments | Description |
-| :--- | :--- | :--- |
-| `ps5_read_memory` | `address`, `pid`, `size=64`, `format="hex"` | Reads bytes as `hex`, `utf8`, `ascii`, or scalars (`u8`/`i8`/`u16`/`i16`/`u32`/`i32`/`u64`/`i64`/`f32`/`f64`). |
-| `ps5_write_memory` | `address`, `data_hex`, `pid` | Writes hex bytes with server-side verification (`write` / `v1.1+`). |
-| `ps5_aob_scan` | `pattern`, `pid`, `start`, `length`, `module="eboot.bin"`, `max_results=32` | Scans module or range for byte patterns with `??` wildcards. |
-| `ps5_disasm_region` | `address`, `pid`, `length=128` | Server-side Zydis disassembly (returns address, length, `rip_rel_target`, `mem_disp`). |
-| `ps5_find_xrefs_to` | `target`, `pid`, `start`, `length`, `module="eboot.bin"` | Finds RIP-relative instructions referencing `target`. |
-
-## Live Debugging (`ptrace` + Port 755)
-
-> [!NOTE]
-> `ps5_debug_attach` binds TCP port `755` on the host PC so `ps5debug-NG` can connect back with stop events. Ensure your firewall permits TCP `755` from the PS5.
-
-| Tool | Arguments | Description |
-| :--- | :--- | :--- |
-| `ps5_debug_attach` | `pid`, `listen_port=755` | Starts interrupt listener and attaches to `pid`. |
-| `ps5_debug_detach` | — | Detaches and stops the interrupt listener. |
-| `ps5_debug_continue` | — | Resumes all threads. |
-| `ps5_debug_step` | `lwpid` (optional) | Single-steps the stopped process or a specific thread. |
-| `ps5_debug_set_breakpoint` | `address`, `index=0`, `enabled=true` | Sets/clears a software breakpoint (`0xCC`, slots `0..29`). |
-| `ps5_debug_set_watchpoint` | `address`, `index=0`, `watch_type="write"`, `length=4`, `enabled=true` | Sets/clears hardware `DR0..DR3` watchpoint (`exec`, `write`, `read/write`; `1/2/4/8` bytes). |
-| `ps5_debug_wait_stop` | `timeout=10.0` | Waits for next `StopEvent` (`lwpid`, `signame`, `tdname`, `dr6`, all GP registers). |
-| `ps5_debug_threads` | — | Lists `lwpid`, priority, and thread name. |
-| `ps5_debug_suspend_thread` | `lwpid` | Suspends a thread. |
-| `ps5_debug_resume_thread` | `lwpid` | Resumes a thread. |
-| `ps5_debug_get_regs` | `lwpid` | Reads FreeBSD amd64 GP registers (`rip`, `rsp`, `rbp`, `rax`..`r15`, `rflags`). |
-| `ps5_debug_read_stack` | `rbp`, `rsp`, `pid`, `depth=16` | Server-side RBP stack walk (up to 64 frames). |
-
-## Kernel Log (`/dev/klog`, Port 3232)
-
-| Tool | Arguments | Description |
-| :--- | :--- | :--- |
-| `ps5_klog_start` | `host` (optional), `port=3232` | Starts background `/dev/klog` ring buffer (2,000 lines). |
-| `ps5_klog_stop` | — | Stops background `/dev/klog` reader. |
-| `ps5_klog_tail` | `lines=50`, `filter_text` | Returns the newest kernel log lines (with optional substring filter). |
+| Tool | Description |
+| :--- | :--- |
+| `ps5_dwarf_load_elf` | Load an unstripped local ELF with DWARF info and associate it with its live PS5 `load_base`. |
+| `ps5_dwarf_resolve_addr` | Resolve a live PS5 runtime address to `function`, `file:line:col`, inline frames, and source snippet. |
+| `ps5_dwarf_resolve_location` | Resolve `file` + `line` or `symbol` to live PS5 runtime address(es) for source-level breakpoints. |
+| `ps5_dwarf_symbolize_crash_dump` | Enrich `ps5_debug_crash_dump` JSON with DWARF function names, `file:line`, and source snippets. |
+| `ps5_dwarf_list_modules` | List all loaded local DWARF ELF modules and their base addresses. |

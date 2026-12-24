@@ -1,101 +1,106 @@
 # ps5debug-mcp
 
-A **zero-dependency** Model Context Protocol (MCP) server for [`ps5debug-NG`](https://github.com/Pharaoh2k/ps5debug-NG), built on top of the pure-Python protocol layer from [`PS5Debug-studio`](https://github.com/Pharaoh2k/PS5Debug-studio).
+Standalone `#![no_std]` Rust **PlayStation 5 Runtime Debugger**, **Native Streamable HTTP MCP Server (`:9094/mcp`)**, **Embedded GDB Remote Serial Protocol Server (`:2159`)**, and **Host DWARF Source-Level Debugging Companion (`:8794/mcp`)**.
 
-It lets AI coding/reversing agents (Claude Code, Antigravity / Gemini, Cursor, VS Code, Windsurf) inspect processes, resolve ASLR module bases, read/write live PS5 memory, scan AOB patterns, disassemble with Zydis, set hardware watchpoints / software breakpoints, walk call stacks, and tail `/dev/klog` — completely standalone with no external disassembler required (and optionally pairs with **Binary Ninja MCP** if you want static ELF decompilation alongside it).
+Built on [`renan-marcel/ps5-mcp-core`](https://github.com/renan-marcel/ps5-mcp-core) (`v0.1.0`) and [`renan-marcel/PS5_PayloadSDK`](https://github.com/renan-marcel/PS5_PayloadSDK) — **100% standalone** with zero dependency on `ps5debug-NG`, zero `SceShellCore` injection, zero `/dev/klog` contention with `ps5-log-mcp` (`:9100`), zero dynamic heap allocation on the PS5, and all-zero `.bss` static state.
 
-## Features
+---
 
-- **Zero external Python dependencies:** Uses only Python 3.10+ standard library (`stdio` JSON-RPC 2.0).
-- **ASLR ↔ Binary Ninja address translation:** `ps5_resolve_address` converts between Binary Ninja / ELF virtual addresses and live PS5 addresses using `PROC_MAPS`.
-- **Memory & Analysis:** `ps5_read_memory` (hex, utf8, ascii, typed scalars `u8..f64`), `ps5_write_memory`, `ps5_aob_scan`, `ps5_disasm_region` (server-side Zydis), `ps5_find_xrefs_to`.
-- **Live Debugging (Ports 744 + 755):** `ps5_debug_attach`, software breakpoints (`0xCC`, 30 slots), hardware watchpoints (`DR0–DR3`), thread list/suspend/resume, GP registers, single-stepping, and server-side RBP stack walk (`ps5_debug_read_stack`).
-- **Kernel Log Streaming (Port 3232):** `ps5_klog_start` + `ps5_klog_tail` with ring-buffer filtering.
+## Architecture
 
-## Requirements
-
-- Python **3.10+** on the host PC.
-- A jailbroken PS5 running the **`ps5debug-NG`** payload (ports `744`, `755`, `3232`).
-- Firewall allowing inbound TCP on port `755` if using breakpoints/watchpoints (`ps5_debug_attach`).
-
-## Installation
-
-Install directly from GitHub Releases (no clone needed):
-
-```bash
-pip install https://github.com/renan-marcel/ps5debug-mcp/releases/latest/download/ps5debug_mcp-0.1.0-py3-none-any.whl
+```text
+                       ┌────────────────────────────────────────────────┐
+  AI Agent (Claude /   │                 PS5 Console                    │
+  Codex / Antigravity) │  ps5debugd.elf (#![no_std] Rust, zero heap)    │
+  ──(MCP HTTP :9094)──►│   ├── MCP Streamable HTTP (2025-03-26) + PIN   │
+                       │   ├── Embedded Web UI (http://<PS5_IP>:9094/)  │
+  GDB / LLDB / VS Code │   ├── Embedded GDBServer RSP (:2159)           │
+  IDA / Binary Ninja   │   ├── yaxpeax-x86 live x86-64 Disassembler     │
+  ──(GDB RSP :2159)───►│   ├── Conditional BPs (0xCC) & DR0-DR3 WPs     │
+                       │   ├── Non-stopping Tracepoint Ring (BSS)       │
+                       │   ├── Memory Snapshots / Diff / AOB / PtrChain │
+                       │   ├── Register Inspector & Diff + Auto Crash   │
+                       │   └── PS5_PayloadSDK (ptrace + mdbg + DMAP)    │
+                       └────────────────────────────────────────────────┘
+                                              │
+  Optional Host Companion (PC)                ▼ (crash dumps / addr <-> file:line)
+  ps5debug-dwarf-mcp (:8794/mcp or --stdio) ──► Pure-Rust DWARF (object + gimli + addr2line)
 ```
 
-Or install directly via Git:
+---
 
-```bash
-pip install git+https://github.com/renan-marcel/ps5debug-mcp.git
+## Key Features
+
+- **Standalone Native PS5 Payload (`ps5debugd.elf`):** Built with `ps5-mcp-core` (6-digit persisted PIN in `/data/ps5debug-mcp/pin.txt`, brute-force lockout, `--quiet` toast suppression, `--port`, CORS, Chrome preconnect protection, guaranteed `SIGTERM` teardown restoring all breakpoints & watchpoints).
+- **Embedded GDBServer (`:2159`):** Speaks GDB Remote Serial Protocol (RSP) directly on the PS5 (`qSupported`, `QStartNoAckMode`, `qXfer:features:read:target.xml` amd64 XML, `g`/`G`, `p`/`P`, `m`/`M`/`X`, `Z0..Z4`/`z0..z4`, `c`/`s`/`vCont`, `qfThreadInfo`, `Hg`/`Hc`, `qRcmd` monitor commands, `Ctrl-C`, `D`/`k`). Connect GDB, LLDB, VS Code, IDA Pro, Binary Ninja, or Ghidra directly.
+- **Disassembly:** Zero-allocation live x86-64 disassembly (`yaxpeax-x86`) directly on PS5 with Intel syntax, raw bytes, `call`/`ret`/`jmp`/`jcc` classification, branch targets, and `RIP`-relative target calculation.
+- **Conditional Breakpoints & Data Breakpoints:** Software breakpoints (`0xCC`, 32 slots) and hardware `DR0–DR3` watchpoints (`exec`/`write`/`rw`, 1/2/4/8 bytes, PS5-safe `0xB8`-byte zero-padded `PT_SETDBREGS`) with full C-like condition evaluation (`rax == 0 && *(u32*)(rdi+0x10) != 0`, `hit_count >= 5`).
+- **Tracepoints:** Non-stopping software breakpoints or hardware watchpoints that log hits, timestamps, TID, GP registers, and an optional watch expression into a 64-entry BSS ring buffer and resume execution transparently.
+- **Memory Inspector:** Hexdump + ASCII, hex, typed scalars (`u8..f64`, `ptr`, `cstr`), multi-level pointer chains, AOB wildcard scanner (`48 8B ?? 05`), and named memory snapshots (4 × 4 KiB) with byte-range diffing.
+- **Register Inspector:** GP registers + decoded `RFLAGS` (`CF PF AF ZF SF TF IF DF OF`), register diff since previous stop, `DR0–DR7`, and FPU/`XMM0–15`.
+- **Crash Dump:** Automatic capture on fatal signals (`SIGSEGV`, `SIGBUS`, `SIGABRT`, `SIGILL`, `SIGFPE`) plus on-demand capture: full registers, FPU, DR, RBP backtrace with module/offset resolution, RIP disassembly, raw stack bytes, and VM maps.
+- **Source-Level Debugging:** Native via GDBServer (`gdb -ex "file game.elf" -ex "target remote <PS5_IP>:2159"`) **and** via the pure-Rust host companion `ps5debug-dwarf-mcp` (`addr <-> file:line:function` + source snippets + crash dump symbolization).
+
+---
+
+## Quick Start
+
+### 1. Build Locally
+
+```powershell
+# Build ps5debugd.elf (Docker + pinned PS5_PayloadSDK + full unit/clippy/E2E tests)
+.\build.ps1
+
+# Optional: build host DWARF companion
+cargo build --release -p ps5debug-dwarf-mcp
 ```
 
-Or clone for local development:
+### 2. Deploy to PS5
 
+Upload `out/ps5debugd.elf` via `ps5launcher` or send it to `elfldr` (`:9021`). On first boot the PS5 displays a TV notification with the 6-digit PIN (persisted in `/data/ps5debug-mcp/pin.txt`).
+
+### 3. Connect Your AI Agent (Streamable HTTP MCP)
+
+Replace `<PS5_IP>` and `<YOUR_PIN>` with your console IP and 6-digit PIN:
+
+**Claude Code:**
 ```bash
-git clone https://github.com/renan-marcel/ps5debug-mcp.git
-cd ps5debug-mcp
-pip install -e .
+claude mcp add --transport http ps5debug http://<PS5_IP>:9094/mcp \
+  --header "Authorization: Bearer <YOUR_PIN>"
 ```
 
-Or run without installing:
-
+**Codex CLI:**
 ```bash
-PYTHONPATH=src python -m ps5debug_mcp
+codex mcp add ps5debug --url http://<PS5_IP>:9094/mcp \
+  --bearer-token-env-var PS5_DEBUG_PIN
 ```
 
-## Client Configuration
-
-### Claude Code (`~/.claude.json` or `.mcp.json`)
-
+**Antigravity (`mcp_config.json`):**
 ```json
 {
   "mcpServers": {
     "ps5debug": {
-      "command": "python",
-      "args": ["-m", "ps5debug_mcp"],
-      "env": {
-        "PS5_DEBUG_HOST": "192.168.1.xxx"
+      "url": "http://<PS5_IP>:9094/mcp",
+      "headers": {
+        "Authorization": "Bearer <YOUR_PIN>"
       }
     }
   }
 }
 ```
 
-### Antigravity / Gemini CLI (`~/.gemini/antigravity/mcp_config.json`)
+### 4. Connect GDB / LLDB / VS Code (Embedded GDBServer)
 
-```json
-{
-  "mcpServers": {
-    "ps5debug": {
-      "command": "python",
-      "args": ["-m", "ps5debug_mcp"],
-      "env": {
-        "PS5_DEBUG_HOST": "192.168.1.xxx"
-      }
-    }
-  }
-}
+```bash
+gdb -ex "file path/to/eboot.elf" \
+    -ex "target remote <PS5_IP>:2159" \
+    -ex "monitor status"
 ```
 
-### Cursor / VS Code / Windsurf
+See [docs/TOOLS.md](docs/TOOLS.md) and [docs/GDB_AND_DWARF.md](docs/GDB_AND_DWARF.md) for the complete reference.
 
-Point the MCP `stdio` entry to `ps5debug-mcp` (if installed via `pip install -e .`) or `python -m ps5debug_mcp` with `PYTHONPATH` pointing to `src/`, and optionally set `PS5_DEBUG_HOST`.
+---
 
-## Documentation
+## License
 
-- [Tools Reference](docs/TOOLS.md) — Every MCP tool, argument, and return payload.
-- [Binary Ninja + PS5 Workflow](docs/BINARY_NINJA_WORKFLOW.md) — Optional guide for combining `binary-ninja` MCP and `ps5debug-mcp`.
-
-## GitFlow & Automated Releases
-
-- **`main` (protected):** Production/release branch. Direct pushes are blocked; changes enter via Pull Request after all CI checks (`Python 3.10–3.13`) pass.
-- **`develop`:** Integration branch for `feature/*` and `fix/*` branches.
-- **Auto Tag & Release:** Every merge/PR into `main` automatically computes the next semantic version tag from Conventional Commits (`feat!:` → major, `feat:` → minor, `fix:`/`chore:`/`ci:` → patch), pushes the `vX.Y.Z` tag, builds `.whl` and `.tar.gz`, and publishes a GitHub Release.
-
-## License & Attribution
-
-Licensed under the **Apache License 2.0** ([LICENSE](LICENSE)).  
-Protocol client (`ps5debug_client.py`) and interrupt listener (`debugger_core.py`) are derived from `PS5Debug-studio` (Apache-2.0) for `ps5debug-NG`.
+GPL-3.0-only (matching `PS5_PayloadSDK` and the PS5 MCP Suite).
