@@ -457,8 +457,8 @@ impl BreakpointTable {
         mem: &mut M,
     ) -> Option<(usize, HitAction)> {
         let mut matched_slot = None;
-        for i in 0..MAX_HW_WPS {
-            if (dr6 & (1u64 << i)) != 0 && self.hw[i].active {
+        for (i, wp) in self.hw.iter().enumerate() {
+            if (dr6 & (1u64 << i)) != 0 && wp.active {
                 matched_slot = Some(i);
                 break;
             }
