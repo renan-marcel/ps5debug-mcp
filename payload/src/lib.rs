@@ -90,6 +90,9 @@ impl Ps5VmMapInfo {
 
 extern "C" {
     fn ps5_dbg_last_errno() -> i32;
+    fn ps5_dbg_fw_hwdbg_unsupported() -> i32;
+    fn ps5_dbg_fw_has_xom_sigtramp() -> i32;
+    fn ps5_dbg_xom_va_overlaps(pid: i32, addr: u64, len: u64) -> i32;
     fn ps5_dbg_init_ptrace_policy() -> i32;
     fn ps5_dbg_list_procs(out: *mut Ps5ProcInfo, max_out: u32, total_out: *mut u32) -> u32;
     fn ps5_dbg_proc_maps(
@@ -283,6 +286,8 @@ impl GdbTransport for FdGdbTx {
 /// Core debugger state (all-zero `const fn new()` so it lands in `.bss`, 0 bytes on disk).
 struct DebugState {
     ptrace_policy_rc: i32,
+    hwdbg_unsupported: bool,
+    xom_sigtramp_guard: bool,
     attached_pid: i32,
     target_stopped: bool,
     current_tid: u32,
@@ -306,6 +311,8 @@ impl DebugState {
     const fn new() -> Self {
         Self {
             ptrace_policy_rc: 0,
+            hwdbg_unsupported: false,
+            xom_sigtramp_guard: false,
             attached_pid: 0,
             target_stopped: false,
             current_tid: 0,
@@ -363,6 +370,10 @@ impl DebugState {
     fn sync_dbregs_all_lwps(&mut self) -> bool {
         if self.attached_pid <= 0 {
             return false;
+        }
+        // FW 14.00+ hypervisor panics cpu_switch on PT_SETDBREGS: never touch DR0-DR7.
+        if self.hwdbg_unsupported {
+            return true;
         }
         let db = self.bps.build_dbregs();
         let n = unsafe {
@@ -747,9 +758,11 @@ impl DebugState {
                 let _ = unsafe { ps5_dbg_write_mem(pid, self.bps.sw[i].addr, orig.as_ptr(), 1) };
             }
         }
-        // Clear hardware watchpoints across all LWPs
+        // Clear hardware watchpoints across all LWPs (skipped on FW 14.00+ to avoid HV DR panic)
         self.bps.clear_all();
-        let _ = self.sync_dbregs_all_lwps();
+        if !self.hwdbg_unsupported {
+            let _ = self.sync_dbregs_all_lwps();
+        }
 
         let rc = unsafe { ps5_dbg_detach(pid) };
         self.attached_pid = 0;
@@ -866,13 +879,28 @@ impl GdbTarget for DebugState {
         if self.attached_pid <= 0 {
             return false;
         }
+        if self.hwdbg_unsupported {
+            // Emulate EXEC watchpoints via managed INT3 on FW 14.00+; reject DR data WPs safely.
+            return if kind == WatchKind::Exec {
+                self.insert_sw_bp(addr)
+            } else {
+                false
+            };
+        }
         if self.bps.insert_hw(None, addr, kind, len, None, false).is_err() {
             return false;
         }
         self.sync_dbregs_all_lwps()
     }
 
-    fn remove_hw_wp(&mut self, addr: u64, _kind: WatchKind, _len: u8) -> bool {
+    fn remove_hw_wp(&mut self, addr: u64, kind: WatchKind, _len: u8) -> bool {
+        if self.hwdbg_unsupported {
+            return if kind == WatchKind::Exec {
+                self.remove_sw_bp(addr)
+            } else {
+                false
+            };
+        }
         let Some(slot) = self.bps.find_hw_by_addr(addr) else {
             return false;
         };
@@ -1041,6 +1069,8 @@ impl DebugApp {
             let _ = self.fw_buf.write_str(s);
         }
         self.dbg.ptrace_policy_rc = unsafe { ps5_dbg_init_ptrace_policy() };
+        self.dbg.hwdbg_unsupported = unsafe { ps5_dbg_fw_hwdbg_unsupported() != 0 };
+        self.dbg.xom_sigtramp_guard = unsafe { ps5_dbg_fw_has_xom_sigtramp() != 0 };
         self.gdb_port = DEFAULT_GDB_PORT;
         self.start_gdb_listener(DEFAULT_GDB_PORT);
     }
@@ -1171,10 +1201,12 @@ impl McpToolHandler for DebugApp {
             "ps5_debug_status" => {
                 let _ = write!(
                     self.dbg.json_buf,
-                    "{{\"service\":\"ps5debugd\",\"version\":\"{}\",\"firmware\":\"{}\",\"ptrace_policy_rc\":{},\"attached_pid\":{},\"stopped\":{},\"current_tid\":{},\"last_signal\":\"{}\",\"sw_breakpoints\":{},\"hw_watchpoints\":{},\"trace_hits\":{},\"crash_dump_available\":{},\"gdb_server\":{{\"enabled\":{},\"port\":{},\"client_connected\":{},\"packets_handled\":{}}}}}",
+                    "{{\"service\":\"ps5debugd\",\"version\":\"{}\",\"firmware\":\"{}\",\"ptrace_policy_rc\":{},\"hw_dbregs_supported\":{},\"xom_sigtramp_guard\":{},\"attached_pid\":{},\"stopped\":{},\"current_tid\":{},\"last_signal\":\"{}\",\"sw_breakpoints\":{},\"hw_watchpoints\":{},\"trace_hits\":{},\"crash_dump_available\":{},\"gdb_server\":{{\"enabled\":{},\"port\":{},\"client_connected\":{},\"packets_handled\":{}}}}}",
                     VERSION,
                     self.fw_buf.as_str(),
                     self.dbg.ptrace_policy_rc,
+                    !self.dbg.hwdbg_unsupported,
+                    self.dbg.xom_sigtramp_guard,
                     self.dbg.attached_pid,
                     self.dbg.target_stopped,
                     self.dbg.current_tid,
@@ -1274,8 +1306,19 @@ impl McpToolHandler for DebugApp {
                     } as usize;
                     let mut main_base = 0u64;
                     for i in 0..nm {
-                        if (self.dbg.maps_buf[i].prot & 4) != 0 {
-                            main_base = self.dbg.maps_buf[i].start;
+                        let m = &self.dbg.maps_buf[i];
+                        let is_xom = self.dbg.xom_sigtramp_guard
+                            && (m.prot == 4
+                                || cstr_slice(&m.name) == "sigtramp_alias"
+                                || unsafe {
+                                    ps5_dbg_xom_va_overlaps(
+                                        app.pid,
+                                        m.start,
+                                        m.end.saturating_sub(m.start),
+                                    ) != 0
+                                });
+                        if (m.prot & 4) != 0 && !is_xom {
+                            main_base = m.start;
                             break;
                         }
                     }
@@ -1556,12 +1599,22 @@ impl McpToolHandler for DebugApp {
                         } as usize;
                         let mut found = None;
                         for i in 0..nm {
-                            if (self.dbg.maps_buf[i].prot & 4) != 0 {
+                            let m = &self.dbg.maps_buf[i];
+                            let is_xom = self.dbg.xom_sigtramp_guard
+                                && (m.prot == 4
+                                    || cstr_slice(&m.name) == "sigtramp_alias"
+                                    || unsafe {
+                                        ps5_dbg_xom_va_overlaps(
+                                            pid,
+                                            m.start,
+                                            m.end.saturating_sub(m.start),
+                                        ) != 0
+                                    });
+                            if (m.prot & 4) != 0 && !is_xom {
                                 found = Some((
-                                    self.dbg.maps_buf[i].start,
-                                    self.dbg.maps_buf[i]
-                                        .end
-                                        .saturating_sub(self.dbg.maps_buf[i].start)
+                                    m.start,
+                                    m.end
+                                        .saturating_sub(m.start)
                                         .min(16 * 1024 * 1024),
                                 ));
                                 break;
@@ -2202,6 +2255,66 @@ impl McpToolHandler for DebugApp {
                 let cond = json_get_str(args_json, "condition")
                     .map(|raw| unescape_json_str(raw, &mut cond_raw))
                     .filter(|s| !s.is_empty());
+
+                if self.dbg.hwdbg_unsupported {
+                    if kind == WatchKind::Exec {
+                        let mut orig = [0u8; 1];
+                        if unsafe {
+                            ps5_dbg_read_mem(self.dbg.attached_pid, addr, orig.as_mut_ptr(), 1) != 0
+                        } {
+                            send_tool_text(
+                                writer,
+                                id_raw,
+                                "{\"error\":\"cannot read original byte for FW 14.xx emulated exec watchpoint\"}",
+                                true,
+                            );
+                            return;
+                        }
+                        let slot = match self
+                            .dbg
+                            .bps
+                            .insert_sw(addr, orig[0], cond, None, is_tp, false)
+                        {
+                            Ok(s) => s,
+                            Err(_) => {
+                                send_tool_text(
+                                    writer,
+                                    id_raw,
+                                    "{\"error\":\"invalid condition or SW breakpoint table full\"}",
+                                    true,
+                                );
+                                return;
+                            }
+                        };
+                        let int3 = [0xCCu8];
+                        if unsafe {
+                            ps5_dbg_write_mem(self.dbg.attached_pid, addr, int3.as_ptr(), 1) != 0
+                        } {
+                            self.dbg.bps.remove_sw_slot(slot);
+                            send_tool_text(
+                                writer,
+                                id_raw,
+                                "{\"error\":\"failed to write INT3 for FW 14.xx exec watchpoint\"}",
+                                true,
+                            );
+                            return;
+                        }
+                        let _ = write!(
+                            self.dbg.json_buf,
+                            "{{\"ok\":true,\"emulated_sw_bp\":true,\"slot\":{},\"address\":\"0x{:016x}\",\"kind\":\"exec\",\"tracepoint\":{}}}",
+                            slot, addr, is_tp
+                        );
+                        send_streaming_tool_text(writer, id_raw, self.dbg.json_buf.as_str(), false);
+                        return;
+                    }
+                    send_tool_text(
+                        writer,
+                        id_raw,
+                        "{\"error\":\"Hardware DR0-DR3 data watchpoints are blocked by FW 14.00+ hypervisor (writing DR regs causes cpu_switch kernel panic). Use software breakpoints or kind='exec'.\"}",
+                        true,
+                    );
+                    return;
+                }
 
                 let slot = match self
                     .dbg
