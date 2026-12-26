@@ -31,6 +31,10 @@ Built on [`renan-marcel/ps5-mcp-core`](https://github.com/renan-marcel/ps5-mcp-c
 
 ## Key Features
 
+- **Firmware Support (FW 3.00–14.42):**
+  - Full kernel offsets (`PS5_PayloadSDK`) and `kpatch` ptrace policy for FW 3.00 through **14.42** (`14.00`, `14.10`, `14.20`, `14.22`, `14.23`, `14.40`, `14.42`).
+  - **FW 14.00+ Hypervisor DR Panic Guard:** Never invokes `PT_SETDBREGS` on FW 14.xx (avoiding `cpu_switch` AMD DR-mask MSR kernel panics); transparently emulates `exec` watchpoints via managed `INT3` software breakpoints.
+  - **FW 14.00+ XOM `sigtramp_alias` Guard:** Protects against immediate silent SoC resets by blocking reads/writes/scans overlapping the HV-enforced execute-only `sigtramp_alias` page (`0x800000000`).
 - **Standalone Native PS5 Payload (`ps5debugd.elf`):** Built with `ps5-mcp-core` (6-digit persisted PIN in `/data/ps5debug-mcp/pin.txt`, brute-force lockout, `--quiet` toast suppression, `--port`, CORS, Chrome preconnect protection, guaranteed `SIGTERM` teardown restoring all breakpoints & watchpoints).
 - **Embedded GDBServer (`:2159`):** Speaks GDB Remote Serial Protocol (RSP) directly on the PS5 (`qSupported`, `QStartNoAckMode`, `qXfer:features:read:target.xml` amd64 XML, `g`/`G`, `p`/`P`, `m`/`M`/`X`, `Z0..Z4`/`z0..z4`, `c`/`s`/`vCont`, `qfThreadInfo`, `Hg`/`Hc`, `qRcmd` monitor commands, `Ctrl-C`, `D`/`k`). Connect GDB, LLDB, VS Code, IDA Pro, Binary Ninja, or Ghidra directly.
 - **Disassembly:** Zero-allocation live x86-64 disassembly (`yaxpeax-x86`) directly on PS5 with Intel syntax, raw bytes, `call`/`ret`/`jmp`/`jcc` classification, branch targets, and `RIP`-relative target calculation.

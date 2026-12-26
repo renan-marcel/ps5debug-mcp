@@ -69,13 +69,86 @@ typedef struct {
 } Ps5VmMapInfo;
 
 static int s_last_errno = 0;
+static uint32_t s_fw_cache = 0;
+
+/* FW 14.00+ XOM sigtramp_alias protection (reading this HV-enforced XOM
+ * 16 KiB kernel-.text page triggers an immediate silent SoC reset). */
+#define XOM_SIGTRAMP_DEFAULT_VA  0x800000000ULL
+#define XOM_SIGTRAMP_DEFAULT_LEN 0x4000ULL
+#define XOM_VA_CACHE_MAX         8
+
+static struct {
+    int32_t  pid;
+    uint64_t start;
+    uint64_t end;
+} s_xom_va_cache[XOM_VA_CACHE_MAX];
+static int s_xom_va_cache_next = 0;
+
+static uint32_t fw_cached_major_minor(void) {
+    if (s_fw_cache == 0) {
+        s_fw_cache = kernel_get_fw_version();
+    }
+    return s_fw_cache & 0xffff0000u;
+}
+
+/* On FW 14.00+, Sony's hypervisor drops DR writes and faults AMD DR-mask MSRs
+ * in cpu_switch whenever PCB_DBREGS is set (kernel panic). Never invoke
+ * PT_SETDBREGS on FW >= 14.00. */
+int32_t ps5_dbg_fw_hwdbg_unsupported(void) {
+    return (fw_cached_major_minor() >= 0x14000000u) ? 1 : 0;
+}
+
+int32_t ps5_dbg_fw_has_xom_sigtramp(void) {
+    return (fw_cached_major_minor() >= 0x14000000u) ? 1 : 0;
+}
+
+static int ranges_overlap(uint64_t a_start, uint64_t a_len,
+                          uint64_t b_start, uint64_t b_len) {
+    if (a_len == 0 || b_len == 0) return 0;
+    uint64_t a_end = a_start + a_len;
+    uint64_t b_end = b_start + b_len;
+    if (a_end < a_start) a_end = ~0ULL;
+    if (b_end < b_start) b_end = ~0ULL;
+    return a_start < b_end && b_start < a_end;
+}
+
+static void xom_sigtramp_record(int32_t pid, uint64_t start, uint64_t end) {
+    if (!ps5_dbg_fw_has_xom_sigtramp() || end <= start) return;
+    for (int i = 0; i < XOM_VA_CACHE_MAX; i++) {
+        if (s_xom_va_cache[i].pid == pid && s_xom_va_cache[i].start == start) {
+            s_xom_va_cache[i].end = end;
+            return;
+        }
+    }
+    int slot = s_xom_va_cache_next;
+    s_xom_va_cache_next = (s_xom_va_cache_next + 1) % XOM_VA_CACHE_MAX;
+    s_xom_va_cache[slot].pid   = pid;
+    s_xom_va_cache[slot].start = start;
+    s_xom_va_cache[slot].end   = end;
+}
+
+int32_t ps5_dbg_xom_va_overlaps(int32_t pid, uint64_t addr, uint64_t len) {
+    if (!ps5_dbg_fw_has_xom_sigtramp() || len == 0) return 0;
+    if (ranges_overlap(addr, len, XOM_SIGTRAMP_DEFAULT_VA, XOM_SIGTRAMP_DEFAULT_LEN)) {
+        return 1;
+    }
+    for (int i = 0; i < XOM_VA_CACHE_MAX; i++) {
+        if (s_xom_va_cache[i].pid == pid && s_xom_va_cache[i].end > s_xom_va_cache[i].start) {
+            if (ranges_overlap(addr, len, s_xom_va_cache[i].start,
+                               s_xom_va_cache[i].end - s_xom_va_cache[i].start)) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
 
 int32_t ps5_dbg_last_errno(void) {
     return (int32_t)s_last_errno;
 }
 
 /*
- * Idempotent FW 3.00-13.60 kernel debug policy flag check (byte[1] |= 3).
+ * Idempotent FW 3.00-14.42 kernel debug policy flag check (byte[1] |= 3).
  * Returns:
  *   0 = already enabled (by jailbreak or prior run)
  *   1 = enabled now
@@ -119,6 +192,10 @@ int32_t ps5_dbg_init_ptrace_policy(void) {
         patch_addr = kbase + 0xD99088LL; break;
     case 0x13600000u:
         patch_addr = kbase + 0xD9C088LL; break;
+    case 0x14000000u: case 0x14100000u: case 0x14200000u:
+    case 0x14220000u: case 0x14230000u:
+    case 0x14400000u: case 0x14420000u:
+        patch_addr = kbase + 0xDA4088LL; break;
     default:
         return -1;
     }
@@ -267,6 +344,11 @@ uint32_t ps5_dbg_proc_maps(int32_t pid, Ps5VmMapInfo *out, uint32_t max_out, uin
             dst->offset = (uint64_t)kve->kve_offset;
             dst->prot = (uint32_t)kve->kve_protection;
             strncpy(dst->name, kve->kve_path, sizeof(dst->name) - 1);
+            if (ps5_dbg_fw_has_xom_sigtramp() &&
+                (strncmp(dst->name, "sigtramp_alias", 14) == 0 ||
+                 (dst->prot == 4u && dst->start == XOM_SIGTRAMP_DEFAULT_VA))) {
+                xom_sigtramp_record(pid, dst->start, dst->end);
+            }
             written++;
         }
         off += (size_t)kve->kve_structsize;
@@ -277,12 +359,20 @@ uint32_t ps5_dbg_proc_maps(int32_t pid, Ps5VmMapInfo *out, uint32_t max_out, uin
 
 int32_t ps5_dbg_read_mem(int32_t pid, uint64_t addr, uint8_t *buf, uint32_t len) {
     if (pid <= 0 || !buf || len == 0) return -1;
+    if (ps5_dbg_xom_va_overlaps(pid, addr, (uint64_t)len)) {
+        s_last_errno = EACCES;
+        return -1;
+    }
     int rc = kernel_proc_copyout((pid_t)pid, (intptr_t)addr, buf, (size_t)len);
     return (rc == 0) ? 0 : -1;
 }
 
 int32_t ps5_dbg_write_mem(int32_t pid, uint64_t addr, const uint8_t *buf, uint32_t len) {
     if (pid <= 0 || !buf || len == 0) return -1;
+    if (ps5_dbg_xom_va_overlaps(pid, addr, (uint64_t)len)) {
+        s_last_errno = EACCES;
+        return -1;
+    }
     int rc = kernel_proc_copyin((pid_t)pid, buf, (intptr_t)addr, (size_t)len);
     return (rc == 0) ? 0 : -1;
 }
@@ -391,6 +481,10 @@ int32_t ps5_dbg_get_dbregs(uint32_t lwp, uint8_t *out128) {
 
 int32_t ps5_dbg_set_dbregs(uint32_t lwp, const uint8_t *in128) {
     if (!in128) return -1;
+    if (ps5_dbg_fw_hwdbg_unsupported()) {
+        s_last_errno = ENOTSUP;
+        return -2;
+    }
     uint64_t full[KERN_DBREG_SIZE / 8];
     memset(full, 0, sizeof(full));
     memcpy(full, in128, DBREG_USER_SIZE);

@@ -18,7 +18,7 @@ pub mod gdb_rsp;
 pub mod inspector;
 pub mod regs;
 
-pub const VERSION: &str = "0.2.0";
+pub const VERSION: &str = "0.2.1";
 pub const DEFAULT_PORT: u16 = 9094;
 pub const DEFAULT_GDB_PORT: u16 = 2159;
 
